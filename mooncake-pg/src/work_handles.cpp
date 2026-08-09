@@ -31,9 +31,9 @@ MooncakeWorkCuda::~MooncakeWorkCuda() {
 }
 
 bool MooncakeWorkCuda::wait(std::chrono::milliseconds timeout) {
-    // Wait until the task has been submitted to TransferEngine:
-    // This tries to ensure that the CUDA kernels required for the transfer
-    // have been launched by the time `waitUntilTasksSubmitted` returns.
+    // Wait until the task has crossed the worker's peer signal barrier. This
+    // ensures that CUDA operations required for the transfer have completed by
+    // the time `waitUntilTasksSubmitted` returns.
     //
     // Why is this needed? PyTorch documentation implies that collective
     // operations should be enqueued when `wait()` returns. In practice, we
@@ -61,14 +61,9 @@ bool MooncakeWorkCuda::wait(std::chrono::milliseconds timeout) {
     // case TE/TENT use `current_stream` to launch those kernels (though it
     // is rare).
     //
-    // Please note that this logic relies on the assumption that TE/TENT
-    // will launch all CUDA operations in `submitTransfer`.
-    // Unfortunately, TcpTransport in TE and TENT currently violates this
-    // assumption (cudaMemcpy(Async) may be called later from a callback),
-    // which can cause hangs in PG when a CUDA operation such as
-    // `x.cpu().item()` follows the collective. For TE's TcpTransport, the
-    // use of cudaMemcpy on the default stream may also contribute to the
-    // hang.
+    // TcpTransport launches cudaMemcpy(Async) later from socket callbacks. The
+    // worker therefore publishes submitted_task_sequence_ only after its peer
+    // signal barrier, when every acknowledged data callback has completed.
     //
     // Besides, for CPU-only transports (like RdmaTransport),
     // waitUntilTasksSubmitted is totally unnecessary, but we keep it for

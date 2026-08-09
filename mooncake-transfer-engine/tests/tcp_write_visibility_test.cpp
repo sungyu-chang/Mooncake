@@ -422,7 +422,7 @@ TEST(TcpWriteVisibilityTest, CompletedWriteIsVisibleToSubsequentRead) {
 }
 
 #ifdef USE_CUDA
-TEST(TcpWriteVisibilityTest, DeviceTransfersDoNotWaitForLegacyDefaultStream) {
+TEST(TcpWriteVisibilityTest, DeviceCopiesDoNotWaitForLegacyDefaultStream) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
         GTEST_SKIP() << "CUDA device required";
@@ -436,30 +436,44 @@ TEST(TcpWriteVisibilityTest, DeviceTransfersDoNotWaitForLegacyDefaultStream) {
     ASSERT_TRUE(h.ok) << "engine/segment setup failed";
 
     constexpr size_t kLength = 64 * 1024;
+    void* device_source = nullptr;
     void* device_target = nullptr;
+    ASSERT_EQ(cudaMalloc(&device_source, kLength), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&device_target, kLength), cudaSuccess);
+    ASSERT_EQ(cudaMemset(device_source, 0x6B, kLength), cudaSuccess);
     ASSERT_EQ(cudaMemset(device_target, 0, kLength), cudaSuccess);
     ASSERT_EQ(h.engine->registerLocalMemory(device_target, kLength, "cuda:0"),
               0);
 
     char* source = static_cast<char*>(h.pool);
 
-    for (auto opcode : {TransferRequest::WRITE, TransferRequest::READ}) {
+    struct CopyCase {
+        TransferRequest::OpCode opcode;
+        void* source;
+        uint64_t target;
+    };
+    const CopyCase cases[] = {
+        {TransferRequest::WRITE, source,
+         reinterpret_cast<uint64_t>(device_target)},
+        {TransferRequest::READ, device_target, h.remote_base},
+        {TransferRequest::WRITE, device_source,
+         reinterpret_cast<uint64_t>(device_target)},
+    };
+
+    for (const auto& copy_case : cases) {
         ASSERT_EQ(cudaMemset(device_target, 0, kLength), cudaSuccess);
         memset(source, 0x6B, kLength);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         ScopedLegacyStreamBlocker blocker;
         ASSERT_TRUE(blocker.start());
 
         auto batch_id = h.engine->allocateBatchID(1);
         TransferRequest request{
-            .opcode = opcode,
-            .source = opcode == TransferRequest::WRITE ? source : device_target,
+            .opcode = copy_case.opcode,
+            .source = copy_case.source,
             .target_id = h.segment_id,
-            .target_offset =
-                opcode == TransferRequest::WRITE
-                    ? reinterpret_cast<uint64_t>(device_target)
-                    : h.remote_base,
+            .target_offset = copy_case.target,
             .length = kLength,
         };
         ASSERT_TRUE(h.engine->submitTransfer(batch_id, {request}).ok());
@@ -489,12 +503,15 @@ TEST(TcpWriteVisibilityTest, DeviceTransfersDoNotWaitForLegacyDefaultStream) {
         }
 
         EXPECT_TRUE(completed_while_legacy_stream_blocked)
-            << "TCP H2D copy inherited a legacy-default-stream dependency for "
-            << "opcode " << static_cast<int>(opcode);
+            << "TCP CUDA copy inherited a legacy-default-stream dependency for "
+            << "opcode " << static_cast<int>(copy_case.opcode)
+            << " source=" << copy_case.source
+            << " target=" << reinterpret_cast<void*>(copy_case.target);
         EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
         EXPECT_TRUE(h.engine->freeBatchID(batch_id).ok());
     }
     EXPECT_EQ(h.engine->unregisterLocalMemory(device_target), 0);
+    EXPECT_EQ(cudaFree(device_source), cudaSuccess);
     EXPECT_EQ(cudaFree(device_target), cudaSuccess);
 }
 #endif

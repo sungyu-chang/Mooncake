@@ -122,10 +122,11 @@ class TcpCudaCopyStreams {
     std::unordered_map<int, cudaStream_t> streams_;
 };
 
-static cudaError_t copyTcpHostToCuda(void* dst, const void* src, size_t size,
-                                    int device) {
+static cudaError_t copyTcpCudaMemoryNonBlocking(void* dst, const void* src,
+                                                size_t size, int device) {
     // A blocking stream would inherit legacy-default-stream dependencies from
-    // a collective that may itself be waiting for this incoming payload.
+    // a collective that may itself be waiting for this copy. This applies to
+    // both incoming H2D and outgoing D2H copies.
     thread_local TcpCudaCopyStreams copy_streams;
     cudaStream_t stream;
     cudaError_t status = copy_streams.get(device, stream);
@@ -402,9 +403,9 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                     cudaSetDevice(cuda_device);
 #if defined(USE_CUDA) || defined(USE_HYGON) || defined(USE_COREX)
                     cudaError_t cuda_status =
-                        copyTcpHostToCuda(addr + total_transferred_bytes_,
-                                          dram_buffer, transferred_bytes,
-                                          cuda_device);
+                        copyTcpCudaMemoryNonBlocking(
+                            addr + total_transferred_bytes_, dram_buffer,
+                            transferred_bytes, cuda_device);
 #elif defined(USE_MACA)
                     cudaError_t cuda_status =
                         copyTcpCudaMemory(addr + total_transferred_bytes_,
@@ -723,9 +724,9 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                     cudaSetDevice(cuda_device);
 #if defined(USE_CUDA) || defined(USE_HYGON) || defined(USE_COREX)
                     cudaError_t cuda_status =
-                        copyTcpHostToCuda(addr + total_transferred_bytes_,
-                                          dram_buffer, transferred_bytes,
-                                          cuda_device);
+                        copyTcpCudaMemoryNonBlocking(
+                            addr + total_transferred_bytes_, dram_buffer,
+                            transferred_bytes, cuda_device);
 #elif defined(USE_MACA)
                     cudaError_t cuda_status =
                         copyTcpCudaMemory(addr + total_transferred_bytes_,
@@ -795,7 +796,11 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         if (cuda_device >= 0) {
             dram_buffer = new char[buffer_size];
             cudaSetDevice(cuda_device);
-#ifdef USE_MACA
+#if defined(USE_CUDA) || defined(USE_HYGON) || defined(USE_COREX)
+            cudaError_t cuda_status = copyTcpCudaMemoryNonBlocking(
+                dram_buffer, addr + total_transferred_bytes_, buffer_size,
+                cuda_device);
+#elif defined(USE_MACA)
             cudaError_t cuda_status = copyTcpCudaMemory(
                 dram_buffer, addr + total_transferred_bytes_, buffer_size);
 #else

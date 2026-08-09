@@ -229,8 +229,6 @@ void MooncakeWorker::startWorker() {
                     task.batchID =
                         group->engine->allocateBatchID(entries.size());
                     group->engine->submitTransfer(task.batchID, entries);
-                    submitted_task_sequence_[i].store(
-                        submit_sequence, std::memory_order_release);
                     activeTime[i] = clock::now();
                     task_status[i].store(TRANSFERRED_1,
                                          std::memory_order_release);
@@ -280,6 +278,15 @@ void MooncakeWorker::startWorker() {
                                     break;
                                 }
                             }
+                        }
+
+                        // A live peer does not imply that the pending transfer
+                        // has made progress. Rate-limit subsequent liveness
+                        // probes; otherwise this hot loop opens control
+                        // connections continuously until ephemeral ports are
+                        // exhausted.
+                        if (diff.count() > *group->collectiveTimeoutUs) {
+                            activeTime[i] = clock::now();
                         }
                     }
 
@@ -457,6 +464,12 @@ void MooncakeWorker::startWorker() {
                             }
                         }
 
+                        // TcpTransport performs CUDA staging from asynchronous
+                        // socket callbacks. Do not let Work::wait block the
+                        // application stream until the peer signal barrier
+                        // proves that every data callback has completed.
+                        submitted_task_sequence_[i].store(
+                            task.submitSequence, std::memory_order_release);
                         task_status[i].store(DONE, std::memory_order_release);
                         task.active = false;
                         if (hasCallback_[i]) {
