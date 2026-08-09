@@ -47,6 +47,10 @@
 #include "transfer_engine.h"
 #include "transport/transport.h"
 
+#ifdef USE_CUDA
+#include "cuda_alike.h"
+#endif
+
 using namespace mooncake;
 
 namespace {
@@ -274,6 +278,52 @@ TransferStatusEnum runOne(TransferEngine* engine, TransferRequest entry) {
     return status.s;
 }
 
+#ifdef USE_CUDA
+struct BlockingCudaCallbackState {
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+};
+
+void CUDART_CB blockLegacyDefaultStream(void* opaque) {
+    auto* state = static_cast<BlockingCudaCallbackState*>(opaque);
+    state->started.store(true, std::memory_order_release);
+    while (!state->release.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+}
+
+class ScopedLegacyStreamBlocker {
+   public:
+    ~ScopedLegacyStreamBlocker() { release(); }
+
+    bool start() {
+        if (cudaLaunchHostFunc(cudaStreamLegacy, blockLegacyDefaultStream,
+                               &state_) != cudaSuccess) {
+            return false;
+        }
+        launched_ = true;
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!state_.started.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return state_.started.load(std::memory_order_acquire);
+    }
+
+    cudaError_t release() {
+        if (!launched_) return cudaSuccess;
+        state_.release.store(true, std::memory_order_release);
+        launched_ = false;
+        return cudaStreamSynchronize(cudaStreamLegacy);
+    }
+
+   private:
+    BlockingCudaCallbackState state_;
+    bool launched_ = false;
+};
+#endif
+
 }  // namespace
 
 TEST(TcpWriteVisibilityTest, CompletedWriteIsVisibleToSubsequentRead) {
@@ -370,6 +420,84 @@ TEST(TcpWriteVisibilityTest, CompletedWriteIsVisibleToSubsequentRead) {
         << first_bad_iter << "; noise failures: " << noise_failures.load()
         << ")";
 }
+
+#ifdef USE_CUDA
+TEST(TcpWriteVisibilityTest, DeviceTransfersDoNotWaitForLegacyDefaultStream) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    const char* env = std::getenv("MC_METADATA_SERVER");
+    std::string metadata_server = env ? env : "P2PHANDSHAKE";
+    EngineHandle h;
+    h.init(metadata_server, "127.0.0.2:17907", 8ull << 20);
+    ASSERT_TRUE(h.ok) << "engine/segment setup failed";
+
+    constexpr size_t kLength = 64 * 1024;
+    void* device_target = nullptr;
+    ASSERT_EQ(cudaMalloc(&device_target, kLength), cudaSuccess);
+    ASSERT_EQ(cudaMemset(device_target, 0, kLength), cudaSuccess);
+    ASSERT_EQ(h.engine->registerLocalMemory(device_target, kLength, "cuda:0"),
+              0);
+
+    char* source = static_cast<char*>(h.pool);
+
+    for (auto opcode : {TransferRequest::WRITE, TransferRequest::READ}) {
+        ASSERT_EQ(cudaMemset(device_target, 0, kLength), cudaSuccess);
+        memset(source, 0x6B, kLength);
+
+        ScopedLegacyStreamBlocker blocker;
+        ASSERT_TRUE(blocker.start());
+
+        auto batch_id = h.engine->allocateBatchID(1);
+        TransferRequest request{
+            .opcode = opcode,
+            .source = opcode == TransferRequest::WRITE ? source : device_target,
+            .target_id = h.segment_id,
+            .target_offset =
+                opcode == TransferRequest::WRITE
+                    ? reinterpret_cast<uint64_t>(device_target)
+                    : h.remote_base,
+            .length = kLength,
+        };
+        ASSERT_TRUE(h.engine->submitTransfer(batch_id, {request}).ok());
+
+        TransferStatus status;
+        status.s = TransferStatusEnum::WAITING;
+        auto transfer_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (status.s == TransferStatusEnum::WAITING &&
+               std::chrono::steady_clock::now() < transfer_deadline) {
+            if (!h.engine->getTransferStatus(batch_id, 0, status).ok()) {
+                status.s = TransferStatusEnum::FAILED;
+            }
+            std::this_thread::yield();
+        }
+        const bool completed_while_legacy_stream_blocked =
+            status.s == TransferStatusEnum::COMPLETED;
+
+        ASSERT_EQ(blocker.release(), cudaSuccess);
+
+        auto cleanup_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (status.s == TransferStatusEnum::WAITING &&
+               std::chrono::steady_clock::now() < cleanup_deadline) {
+            ASSERT_TRUE(h.engine->getTransferStatus(batch_id, 0, status).ok());
+            std::this_thread::yield();
+        }
+
+        EXPECT_TRUE(completed_while_legacy_stream_blocked)
+            << "TCP H2D copy inherited a legacy-default-stream dependency for "
+            << "opcode " << static_cast<int>(opcode);
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_TRUE(h.engine->freeBatchID(batch_id).ok());
+    }
+    EXPECT_EQ(h.engine->unregisterLocalMemory(device_target), 0);
+    EXPECT_EQ(cudaFree(device_target), cudaSuccess);
+}
+#endif
 
 // A server-side rejection must surface as FAILED, not silent success: under
 // v1 framing a single-chunk WRITE to an unregistered address reported
